@@ -409,21 +409,35 @@ async def receive_contact(message: Message, state: FSMContext):
 async def list_active(message: Message):
     async with pool.acquire() as conn:
         rows = await conn.fetch("""
-            SELECT g.id,g.title,g.ends_at,g.winners_count,COUNT(p.id)::INT AS total
+            SELECT g.id,g.title,g.ends_at,g.winners_count,g.status,g.result_posted_at,
+                   COUNT(p.id)::INT AS total
             FROM giveaways g LEFT JOIN participants p ON p.giveaway_id=g.id
-            WHERE g.status='active' GROUP BY g.id ORDER BY g.created_at DESC LIMIT 25
+            GROUP BY g.id ORDER BY g.created_at DESC LIMIT 25
         """)
     if not rows:
-        await message.answer("Faol tanlovlar yo‘q.")
+        await message.answer("Tanlovlar hali mavjud emas.")
         return
-    lines = ["📊 <b>Faol tanlovlar</b>"]
+    await message.answer("📊 <b>Tanlovlar ro‘yxati</b>\nKerakli tanlovni tanlang:")
     for row in rows:
-        lines.append(
-            f"\n<b>#{row['id']} — {html.escape(row['title'])}</b>\n"
-            f"👥 {row['total']} ishtirokchi · 🏆 {row['winners_count']} g‘olib\n"
-            f"⏳ {remaining(row['ends_at'])}\n<code>/draw {row['id']}</code>"
+        text = (
+            f"<b>#{row['id']} — {html.escape(row['title'])}</b>\n"
+            f"📌 Holat: {row['status']}\n👥 Ishtirokchilar: {row['total']} · 🏆 G‘oliblar: {row['winners_count']}\n"
+            f"⏳ {remaining(row['ends_at'])}"
         )
-    await message.answer("\n".join(lines))
+        buttons = []
+        if row["status"] == "active":
+            if row["ends_at"] <= datetime.now(timezone.utc):
+                buttons.append([InlineKeyboardButton(text="🎲 G‘oliblarni aniqlash", callback_data=f"draw:{row['id']}")])
+            else:
+                text += "\nQur'a tanlov muddati tugagach ochiladi."
+        elif row["status"] == "completed":
+            if row["result_posted_at"]:
+                text += "\n✅ Natija kanalga yuborilgan."
+            else:
+                buttons.append([InlineKeyboardButton(text="📋 G‘oliblar ro‘yxatini ko‘rish", callback_data=f"draw:{row['id']}")])
+                buttons.append([InlineKeyboardButton(text="📢 Kanalga yuborish", callback_data=f"publish:{row['id']}")])
+        keyboard = InlineKeyboardMarkup(inline_keyboard=buttons) if buttons else None
+        await message.answer(text, reply_markup=keyboard)
 
 
 @dp.message(Command("active"))
@@ -456,23 +470,19 @@ async def participants_command(message: Message, command: CommandObject):
     await message.answer_document(file, caption=f"📋 {html.escape(giveaway['title'])}\nIshtirokchilar: {len(rows)}")
 
 
-@dp.message(Command("draw"))
-async def draw_command(message: Message, command: CommandObject):
-    if not admin(message.from_user.id):
-        return
-    try:
-        gid = int((command.args or "").strip())
-    except ValueError:
-        await message.answer("Foydalanish: /draw 12")
-        return
+async def draw_giveaway(message: Message, gid: int):
     async with pool.acquire() as conn:
         async with conn.transaction():
             giveaway = await conn.fetchrow("SELECT * FROM giveaways WHERE id=$1 FOR UPDATE", gid)
             if not giveaway:
                 await message.answer("Tanlov topilmadi.")
                 return
+            if giveaway["status"] == "completed":
+                winners = await conn.fetch("SELECT place,user_id,username,first_name,prize FROM giveaway_winners WHERE giveaway_id=$1 ORDER BY place", gid)
+                await show_winner_preview(message, giveaway, winners)
+                return
             if giveaway["status"] != "active":
-                await message.answer("Tanlov faol emas yoki qur'a allaqachon o‘tkazilgan.")
+                await message.answer("Tanlov faol emas yoki qur'a jarayonida.")
                 return
             if giveaway["ends_at"] > datetime.now(timezone.utc):
                 await message.answer(f"⏳ Tanlov hali tugamagan. Qolgan vaqt: {remaining(giveaway['ends_at'])}")
@@ -485,26 +495,7 @@ async def draw_command(message: Message, command: CommandObject):
         if await is_subscribed(giveaway["channel_id"], person["user_id"]):
             eligible.append(person)
 
-    if not eligible:
-        async with pool.acquire() as conn:
-            await conn.execute("UPDATE giveaways SET status='completed',completed_at=NOW() WHERE id=$1", gid)
-        notice = (
-            f"⚠️ <b>{html.escape(giveaway['title'])} — TANLOV YAKUNLANDI</b>\n\n"
-            "Qayta tekshiruvdan so‘ng kanalga obunasi tasdiqlangan ishtirokchi topilmadi. "
-            "Shu sababli ushbu tanlovda g‘olib aniqlanmadi.\n\n"
-            "📩 Savollar bo‘yicha admin: @asomiddinmeliboyev"
-        )
-        try:
-            post = await bot.send_message(giveaway["channel_id"], notice)
-            async with pool.acquire() as conn:
-                await conn.execute("UPDATE giveaways SET result_post_message_id=$1,result_posted_at=NOW() WHERE id=$2", post.message_id, gid)
-            await message.answer("⚠️ Obunasi tasdiqlangan ishtirokchi topilmadi. Bu haqda kanalga xabar yuborildi.")
-        except TelegramAPIError:
-            log.exception("Could not publish empty draw result for giveaway %s", gid)
-            await message.answer("⚠️ Obunasi tasdiqlangan ishtirokchi topilmadi. Kanalga xabar yuborilmadi.")
-        return
-
-    chosen = random.SystemRandom().sample(eligible, min(giveaway["winners_count"], len(eligible)))
+    chosen = random.SystemRandom().sample(eligible, min(giveaway["winners_count"], len(eligible))) if eligible else []
     try:
         async with pool.acquire() as conn:
             async with conn.transaction():
@@ -521,34 +512,135 @@ async def draw_command(message: Message, command: CommandObject):
         await message.answer("❌ Natijani saqlashda xatolik. Qur'ani qayta boshlash mumkin.")
         return
 
-    lines = [
-        f"🎉 <b>{html.escape(giveaway['title'])} — G‘OLIBLAR!</b>",
-        f"👥 Ro‘yxat: {len(participants)} · ✅ Obunasi tasdiqlandi: {len(eligible)}",
-        ""
-    ]
-    medals = ["🥇", "🥈", "🥉"]
-    for place, person in enumerate(chosen, 1):
-        name = html.escape(person["first_name"])
-        username = f" (@{html.escape(person['username'])})" if person["username"] else ""
-        medal = medals[place - 1] if place <= len(medals) else "🎁"
-        lines.append(f"{medal} <b>{place}-o‘rin:</b> {name}{username}\n🎁 {html.escape(giveaway['prizes'][place - 1])}")
-    lines.append("\nRandom qur'a yakunlandi. Barcha g‘oliblarni tabriklaymiz! 🥳")
-    result = "\n".join(lines)
-    result += "\n\n📩 Sovrinni olish uchun admin bilan bog‘laning: @asomiddinmeliboyev"
-    try:
+    winners = []
+    if chosen:
         async with pool.acquire() as conn:
-            already_posted = await conn.fetchval("SELECT result_posted_at FROM giveaways WHERE id=$1", gid)
-        if already_posted:
-            await message.answer("ℹ️ Bu tanlov natijalari kanalga avval joylangan.")
-            return
+            winners = await conn.fetch("SELECT place,user_id,username,first_name,prize FROM giveaway_winners WHERE giveaway_id=$1 ORDER BY place", gid)
+    await show_winner_preview(message, giveaway, winners, total=len(participants), eligible_count=len(eligible))
+
+
+async def show_winner_preview(message: Message, giveaway, winners, total=None, eligible_count=None):
+    gid = giveaway["id"]
+    posted = giveaway["result_posted_at"]
+    if not winners:
+        text = (
+            f"⚠️ <b>{html.escape(giveaway['title'])}</b>\n\n"
+            "Qayta tekshiruvdan so‘ng kanalga obunasi tasdiqlangan ishtirokchi topilmadi. "
+            "Shu sababli g‘olib aniqlanmadi.\n\n"
+            "Quyidagi tugma orqali ushbu holat haqidagi xabarni kanalga yuborishingiz mumkin."
+        )
+    else:
+        lines = [
+            f"🎉 <b>{html.escape(giveaway['title'])} — G‘OLIBLAR!</b>",
+            f"👥 Ro‘yxat: {total if total is not None else '—'} · ✅ Obunasi tasdiqlandi: {eligible_count if eligible_count is not None else '—'}",
+            ""
+        ]
+        medals = ["🥇", "🥈", "🥉"]
+        for row in winners:
+            place = row["place"]
+            name = html.escape(row["first_name"])
+            username = f" (@{html.escape(row['username'])})" if row["username"] else ""
+            medal = medals[place - 1] if place <= len(medals) else "🎁"
+            lines.append(f"{medal} <b>{place}-o‘rin:</b> {name}{username}\n🎁 {html.escape(row['prize'])}")
+        lines.extend(["", "🥳 Barcha g‘oliblarni chin qalbdan tabriklaymiz!", "", "📩 Sovrinni olish uchun admin bilan bog‘laning: @asomiddinmeliboyev"])
+        text = "\n".join(lines)
+
+    if posted:
+        await message.answer("ℹ️ Bu tanlov natijalari kanalga avval yuborilgan.\n\n" + text)
+        return
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📢 Kanalga yuborish", callback_data=f"publish:{gid}")]
+    ])
+    await message.answer("📋 <b>G‘oliblar ro‘yxati tayyor. Tekshirib chiqing:</b>\n\n" + text, reply_markup=keyboard)
+
+
+async def publish_giveaway(message: Message, gid: int):
+    async with pool.acquire() as conn:
+        giveaway = await conn.fetchrow("SELECT * FROM giveaways WHERE id=$1", gid)
+        winners = await conn.fetch("SELECT place,username,first_name,prize FROM giveaway_winners WHERE giveaway_id=$1 ORDER BY place", gid)
+    if not giveaway or giveaway["status"] != "completed":
+        await message.answer("Bu tanlov uchun g‘oliblar hali aniqlanmagan.")
+        return
+    if giveaway["result_posted_at"]:
+        await message.answer("ℹ️ Natijalar kanalga avval yuborilgan.")
+        return
+
+    if not winners:
+        result = (
+            f"⚠️ <b>{html.escape(giveaway['title'])} — TANLOV YAKUNLANDI</b>\n\n"
+            "Qayta tekshiruvdan so‘ng kanalga obunasi tasdiqlangan ishtirokchi topilmadi. "
+            "Shu sababli ushbu tanlovda g‘olib aniqlanmadi.\n\n"
+            "📩 Savollar bo‘yicha admin: @asomiddinmeliboyev"
+        )
+    else:
+        lines = [f"🎉 <b>{html.escape(giveaway['title'])} — G‘OLIBLAR!</b>", "", "🏆 <b>Tanlov g‘oliblari:</b>", ""]
+        medals = ["🥇", "🥈", "🥉"]
+        for row in winners:
+            place = row["place"]
+            name = html.escape(row["first_name"])
+            username = f" (@{html.escape(row['username'])})" if row["username"] else ""
+            medal = medals[place - 1] if place <= len(medals) else "🎁"
+            lines.append(f"{medal} <b>{place}-o‘rin:</b> {name}{username}\n🎁 Sovrin: <b>{html.escape(row['prize'])}</b>")
+        lines.extend([
+            "",
+            "━━━━━━━━━━━━━━━━━━",
+            "🥳 <b>Barcha g‘oliblarni chin qalbdan tabriklaymiz!</b>",
+            "Ishtirok etgan barchaga katta rahmat! Keyingi tanlovlarda ham faol bo‘ling. 🍀",
+            "",
+            "📩 <b>Sovrinni olish uchun admin bilan bog‘laning:</b> @asomiddinmeliboyev"
+        ])
+        result = "\n".join(lines)
+
+    try:
         post = await bot.send_message(giveaway["channel_id"], result)
         async with pool.acquire() as conn:
-            await conn.execute("UPDATE giveaways SET result_post_message_id=$1,result_posted_at=NOW() WHERE id=$2", post.message_id, gid)
+            await conn.execute(
+                "UPDATE giveaways SET result_post_message_id=$1,result_posted_at=NOW() WHERE id=$2 AND result_posted_at IS NULL",
+                post.message_id, gid
+            )
     except TelegramAPIError:
-        log.exception("Could not publish draw result to channel")
-        await message.answer("G‘oliblar bazaga saqlandi, ammo kanalga natija yuborilmadi. Botning post yuborish huquqini tekshiring.\n\n" + result)
+        log.exception("Could not publish draw result for giveaway %s", gid)
+        await message.answer("❌ Kanalga yuborib bo‘lmadi. Botning kanal admin huquqini va post yuborish ruxsatini tekshiring.")
         return
-    await message.answer("✅ Qur'a yakunlandi va natijalar kanalga joylandi.\n\n" + result)
+    await message.answer("✅ Natijalar sizning tasdiqingiz bilan kanalga muvaffaqiyatli joylandi! 🎉")
+
+
+@dp.message(Command("draw"))
+async def draw_command(message: Message, command: CommandObject):
+    if not admin(message.from_user.id):
+        return
+    try:
+        gid = int((command.args or "").strip())
+    except ValueError:
+        await message.answer("Foydalanish: /draw 12")
+        return
+    await draw_giveaway(message, gid)
+
+
+@dp.callback_query(F.data.startswith("draw:"))
+async def draw_button(callback: CallbackQuery):
+    if not admin(callback.from_user.id):
+        await callback.answer("Ruxsat yo‘q", show_alert=True)
+        return
+    try:
+        gid = int(callback.data.split(":")[1])
+        await callback.answer("Qur'a bajarilmoqda...")
+        await draw_giveaway(callback.message, gid)
+    except (ValueError, IndexError):
+        await callback.answer("Noto‘g‘ri so‘rov.", show_alert=True)
+
+
+@dp.callback_query(F.data.startswith("publish:"))
+async def publish_button(callback: CallbackQuery):
+    if not admin(callback.from_user.id):
+        await callback.answer("Ruxsat yo‘q", show_alert=True)
+        return
+    try:
+        gid = int(callback.data.split(":")[1])
+        await callback.answer("Kanalga yuborilmoqda...")
+        await publish_giveaway(callback.message, gid)
+    except (ValueError, IndexError):
+        await callback.answer("Noto‘g‘ri so‘rov.", show_alert=True)
 
 
 @dp.message(Command("publish"))
@@ -560,38 +652,7 @@ async def publish_command(message: Message, command: CommandObject):
     except ValueError:
         await message.answer("Foydalanish: /publish 12")
         return
-    async with pool.acquire() as conn:
-        giveaway = await conn.fetchrow("SELECT * FROM giveaways WHERE id=$1", gid)
-        winners = await conn.fetch("SELECT place,username,first_name,prize FROM giveaway_winners WHERE giveaway_id=$1 ORDER BY place", gid)
-        posted = await conn.fetchval("SELECT result_posted_at FROM giveaways WHERE id=$1", gid)
-    if not giveaway or giveaway["status"] != "completed":
-        await message.answer("Bu tanlov uchun qur'a hali yakunlanmagan.")
-        return
-    if posted:
-        await message.answer("Natijalar avvalroq kanalga joylangan.")
-        return
-    if not winners:
-        await message.answer("Saqlangan g‘oliblar topilmadi. Kanalga e’lon yuborilmadi.")
-        return
-    lines = [f"🎉 <b>{html.escape(giveaway['title'])} — G‘OLIBLAR!</b>", ""]
-    medals = ["🥇", "🥈", "🥉"]
-    for row in winners:
-        name = html.escape(row["first_name"])
-        username = f" (@{html.escape(row['username'])})" if row["username"] else ""
-        medal = medals[row["place"] - 1] if row["place"] <= len(medals) else "🎁"
-        lines.append(f"{medal} <b>{row['place']}-o‘rin:</b> {name}{username}\n🎁 {html.escape(row['prize'])}")
-    lines.append("\n🥳 Barcha g‘oliblarni tabriklaymiz!")
-    lines.append("\n📩 Sovrinni olish uchun admin bilan bog‘laning: @asomiddinmeliboyev")
-    result = "\n".join(lines)
-    try:
-        post = await bot.send_message(giveaway["channel_id"], result)
-        async with pool.acquire() as conn:
-            await conn.execute("UPDATE giveaways SET result_post_message_id=$1,result_posted_at=NOW() WHERE id=$2 AND result_posted_at IS NULL", post.message_id, gid)
-    except TelegramAPIError:
-        log.exception("Retry publishing failed for giveaway %s", gid)
-        await message.answer("Kanalga yuborib bo‘lmadi. Botning kanal admin huquqini tekshiring.")
-        return
-    await message.answer("✅ Saqlangan g‘oliblar ro‘yxati kanalga joylandi.")
+    await publish_giveaway(message, gid)
 
 
 async def expiry_notifier():
