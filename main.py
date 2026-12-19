@@ -16,7 +16,7 @@ from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
-from aiogram.types import BufferedInputFile, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import (BufferedInputFile, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message, ReplyKeyboardMarkup, KeyboardButton, ReplyKeyboardRemove)
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -39,9 +39,14 @@ class NewGiveaway(StatesGroup):
     title = State()
     channel = State()
     channel_url = State()
+    rules = State()
     duration = State()
     winners = State()
     prizes = State()
+
+
+class Registration(StatesGroup):
+    contact = State()
 
 
 def admin(user_id: int) -> bool:
@@ -75,6 +80,7 @@ async def init_db() -> None:
             title TEXT NOT NULL,
             channel_id TEXT NOT NULL,
             channel_url TEXT NOT NULL,
+            rules TEXT NOT NULL DEFAULT '',
             duration_hours INTEGER NOT NULL,
             winners_count INTEGER NOT NULL,
             prizes TEXT[] NOT NULL,
@@ -83,6 +89,9 @@ async def init_db() -> None:
             starts_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
             ends_at TIMESTAMPTZ NOT NULL,
             post_message_id BIGINT,
+            result_post_message_id BIGINT,
+            result_posted_at TIMESTAMPTZ,
+            expiry_notified_at TIMESTAMPTZ,
             created_by BIGINT NOT NULL,
             created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
             completed_at TIMESTAMPTZ
@@ -93,9 +102,15 @@ async def init_db() -> None:
             user_id BIGINT NOT NULL,
             username TEXT,
             first_name TEXT NOT NULL,
+            phone_number TEXT,
             joined_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
             UNIQUE(giveaway_id,user_id)
         );
+        ALTER TABLE giveaways ADD COLUMN IF NOT EXISTS rules TEXT NOT NULL DEFAULT '';
+        ALTER TABLE giveaways ADD COLUMN IF NOT EXISTS result_post_message_id BIGINT;
+        ALTER TABLE giveaways ADD COLUMN IF NOT EXISTS result_posted_at TIMESTAMPTZ;
+        ALTER TABLE giveaways ADD COLUMN IF NOT EXISTS expiry_notified_at TIMESTAMPTZ;
+        ALTER TABLE participants ADD COLUMN IF NOT EXISTS phone_number TEXT;
         CREATE INDEX IF NOT EXISTS idx_participants_giveaway ON participants(giveaway_id);
         CREATE TABLE IF NOT EXISTS giveaway_winners (
             id BIGSERIAL PRIMARY KEY,
@@ -129,7 +144,23 @@ async def is_subscribed(channel_id: str, user_id: int) -> bool:
         return False
 
 
-async def join_giveaway(target, gid: int, user) -> None:
+async def list_user_giveaways(message: Message):
+    async with pool.acquire() as conn:
+        rows = await conn.fetch("""
+            SELECT id,title,ends_at,winners_count FROM giveaways
+            WHERE status='active' AND ends_at>NOW() ORDER BY ends_at LIMIT 20
+        """)
+    if not rows:
+        await message.answer("Hozircha faol tanlovlar mavjud emas. Yangi tanlovlar e’lon qilinishini kuting.")
+        return
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=f"🎁 {row['title'][:45]} · #{row['id']}", callback_data=f"join:{row['id']}")]
+        for row in rows
+    ])
+    await message.answer("🎉 <b>Faol tanlovlar</b>\nQatnashmoqchi bo‘lgan tanlovingizni tanlang:", reply_markup=keyboard)
+
+
+async def join_giveaway(target, gid: int, user, state: FSMContext) -> None:
     giveaway = await get_giveaway(gid)
     if not giveaway:
         await target.answer("❌ Tanlov topilmadi.")
@@ -144,39 +175,38 @@ async def join_giveaway(target, gid: int, user) -> None:
         ])
         await target.answer("Avval kanalga obuna bo‘ling, keyin qayta tekshiring.", reply_markup=keyboard)
         return
-    async with pool.acquire() as conn:
-        async with conn.transaction():
-            current = await conn.fetchrow("SELECT * FROM giveaways WHERE id=$1 FOR UPDATE", gid)
-            if not current or current["status"] != "active" or current["ends_at"] <= datetime.now(timezone.utc):
-                await target.answer("⏳ Tanlov yakunlangan.")
-                return
-            await conn.execute("""
-                INSERT INTO participants(giveaway_id,user_id,username,first_name)
-                VALUES($1,$2,$3,$4) ON CONFLICT(giveaway_id,user_id) DO NOTHING
-            """, gid, user.id, user.username, user.first_name or "Telegram foydalanuvchisi")
-            count = await conn.fetchval("SELECT COUNT(*) FROM participants WHERE giveaway_id=$1", gid)
-    await target.answer(f"🎉 Siz tanlov ishtirokchilari ro‘yxatidasiz!\n👥 Ishtirokchilar: <b>{count}</b>")
+    await state.update_data(giveaway_id=gid)
+    await state.set_state(Registration.contact)
+    rules = html.escape(giveaway["rules"] or "Qo‘shimcha shartlar belgilanmagan.")
+    keyboard = ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text="📱 Telefon raqamimni yuborish", request_contact=True)]], resize_keyboard=True, one_time_keyboard=True)
+    await target.answer(
+        f"🎁 <b>{html.escape(giveaway['title'])}</b>\n\n📋 <b>Tanlov shartlari:</b>\n{rules}\n\n"
+        f"🏆 G‘oliblar soni: <b>{giveaway['winners_count']}</b>\n"
+        "🎲 Muddat tugagach, kanalga obunasi tasdiqlangan qatnashchilar orasidan g‘oliblar tasodifiy tanlanadi.\n\n"
+        "Ishtirokni yakunlash uchun o‘zingizning telefon raqamingizni yuboring.",
+        reply_markup=keyboard
+    )
 
 
 @dp.message(CommandStart())
-async def start(message: Message, command: CommandObject):
+async def start(message: Message, command: CommandObject, state: FSMContext):
     arg = (command.args or "").strip()
     if arg.startswith("join_"):
         try:
-            await join_giveaway(message, int(arg[5:]), message.from_user)
+            await join_giveaway(message, int(arg[5:]), message.from_user, state)
         except ValueError:
             await message.answer("Noto‘g‘ri tanlov havolasi.")
         return
     if admin(message.from_user.id):
         await message.answer("👋 <b>Giveawaybot admin paneli</b>", reply_markup=panel())
     else:
-        await message.answer("Assalomu alaykum! Tanlovda qatnashish uchun kanal postidagi «Ishtirok etish» tugmasini bosing.")
+        await list_user_giveaways(message)
 
 
 @dp.callback_query(F.data.startswith("join:"))
-async def check_join(callback: CallbackQuery):
+async def check_join(callback: CallbackQuery, state: FSMContext):
     try:
-        await join_giveaway(callback.message, int(callback.data.split(":")[1]), callback.from_user)
+        await join_giveaway(callback.message, int(callback.data.split(":")[1]), callback.from_user, state)
         await callback.answer()
     except (ValueError, IndexError):
         await callback.answer("Noto‘g‘ri so‘rov.", show_alert=True)
@@ -267,8 +297,19 @@ async def set_channel_url(message: Message, state: FSMContext):
         await message.answer("Havola https://t.me/... ko‘rinishida bo‘lishi kerak:")
         return
     await state.update_data(channel_url=url)
+    await state.set_state(NewGiveaway.rules)
+    await message.answer("📋 Tanlov shartlarini yuboring. Bir nechta shart bo‘lsa, har birini yangi qatordan yozing:")
+
+
+@dp.message(NewGiveaway.rules)
+async def set_rules(message: Message, state: FSMContext):
+    rules = (message.text or "").strip()
+    if not rules or len(rules) > 2500:
+        await message.answer("Shartlar 1–2500 belgidan iborat bo‘lsin. Qayta yuboring:")
+        return
+    await state.update_data(rules=rules)
     await state.set_state(NewGiveaway.duration)
-    await message.answer("⏱ Tanlov davomiyligini soatlarda yuboring. 3 kun = 72 soat.")
+    await message.answer("⏱ Tanlov davomiyligini soatlarda yuboring. Masalan, 3 kun = 72 soat.")
 
 
 @dp.message(NewGiveaway.duration)
@@ -314,38 +355,55 @@ async def set_prizes(message: Message, state: FSMContext):
             raise RuntimeError("Bot kanal administratori emas.")
         async with pool.acquire() as conn:
             gid = await conn.fetchval("""
-                INSERT INTO giveaways(title,channel_id,channel_url,duration_hours,winners_count,prizes,ends_at,created_by)
-                VALUES($1,$2,$3,$4,$5,$6,NOW()+($4 * INTERVAL '1 hour'),$7) RETURNING id
-            """, data["title"], data["channel_id"], data["channel_url"], data["hours"], data["winners"], prizes, message.from_user.id)
+                INSERT INTO giveaways(title,channel_id,channel_url,rules,duration_hours,winners_count,prizes,ends_at,created_by)
+                VALUES($1,$2,$3,$4,$5::INTEGER,$6,$7,NOW()+($5::INTEGER * INTERVAL '1 hour'),$8) RETURNING id
+            """, data["title"], data["channel_id"], data["channel_url"], data["rules"], data["hours"], data["winners"], prizes, message.from_user.id)
             row = await conn.fetchrow("SELECT ends_at FROM giveaways WHERE id=$1", gid)
         bot_link = f"https://t.me/{bot_username}?start=join_{gid}"
-        text = (
-            f"🎁 <b>{html.escape(data['title'])}</b>\n\n🏆 <b>Sovrinlar:</b>\n"
-            + "\n".join(f"{i}. {html.escape(prize)}" for i, prize in enumerate(prizes, 1))
-            + f"\n\n👥 G‘oliblar: <b>{data['winners']}</b>"
-            + f"\n⏳ Davomiyligi: <b>{data['hours']} soat</b>"
-            + "\n\nQatnashish uchun tugmani bosing. Bot kanalga obunangizni tekshiradi."
-        )
-        post = await bot.send_message(
-            data["channel_id"], text,
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text="🎉 Tanlovda ishtirok etish", url=bot_link)]
-            ])
-        )
-        async with pool.acquire() as conn:
-            await conn.execute("UPDATE giveaways SET post_message_id=$1 WHERE id=$2", post.message_id, gid)
         await message.answer(
             f"✅ <b>Tanlov yaratildi!</b>\nID: <code>{gid}</code>\n"
             f"👥 G‘oliblar: {data['winners']}\n⏳ Muddat: {data['hours']} soat\n"
             f"📅 Tugash vaqti: {row['ends_at'].astimezone().strftime('%d.%m.%Y %H:%M')}\n\n"
+            f"📢 Kanalga e’lonni o‘zingiz joylashingiz mumkin. Ishtirok havolasi:\n{bot_link}\n\n"
             f"Qur'a: <code>/draw {gid}</code>\nRo‘yxat: <code>/participants {gid}</code>",
-            reply_markup=panel()
+            reply_markup=panel(), disable_web_page_preview=True
         )
     except Exception:
         log.exception("Giveaway creation failed")
         await message.answer("❌ Tanlov yaratilmadi. Kanal ID, bot admin huquqlari va post yuborish ruxsatini tekshiring.")
     finally:
         await state.clear()
+
+
+@dp.message(Registration.contact)
+async def receive_contact(message: Message, state: FSMContext):
+    contact = message.contact
+    if not contact:
+        await message.answer("Iltimos, pastdagi tugma orqali telefon raqamingizni yuboring.")
+        return
+    if contact.user_id != message.from_user.id:
+        await message.answer("❌ Faqat o‘zingizga tegishli telefon raqamini yuborishingiz mumkin.")
+        return
+    data = await state.get_data()
+    gid = data.get("giveaway_id")
+    if not gid:
+        await state.clear()
+        await message.answer("Ro‘yxatdan o‘tish sessiyasi topilmadi. /start buyrug‘ini bosing.", reply_markup=ReplyKeyboardRemove())
+        return
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            current = await conn.fetchrow("SELECT * FROM giveaways WHERE id=$1 FOR UPDATE", gid)
+            if not current or current["status"] != "active" or current["ends_at"] <= datetime.now(timezone.utc):
+                await state.clear()
+                await message.answer("⏳ Bu tanlov yakunlangan.", reply_markup=ReplyKeyboardRemove())
+                return
+            await conn.execute("""
+                INSERT INTO participants(giveaway_id,user_id,username,first_name,phone_number)
+                VALUES($1,$2,$3,$4,$5)
+                ON CONFLICT(giveaway_id,user_id) DO UPDATE SET phone_number=COALESCE(participants.phone_number,EXCLUDED.phone_number)
+            """, gid, message.from_user.id, message.from_user.username, message.from_user.first_name or "Telegram foydalanuvchisi", contact.phone_number)
+    await state.clear()
+    await message.answer("✅ Siz tanlovda muvaffaqiyatli ro‘yxatdan o‘tdingiz! Agar g‘olib bo‘lsangiz, adminlarimiz siz bilan bog‘lanishadi.", reply_markup=ReplyKeyboardRemove())
 
 
 async def list_active(message: Message):
@@ -385,15 +443,15 @@ async def participants_command(message: Message, command: CommandObject):
         return
     async with pool.acquire() as conn:
         giveaway = await conn.fetchrow("SELECT title FROM giveaways WHERE id=$1", gid)
-        rows = await conn.fetch("SELECT user_id,username,first_name,joined_at FROM participants WHERE giveaway_id=$1 ORDER BY joined_at", gid)
+        rows = await conn.fetch("SELECT user_id,username,first_name,phone_number,joined_at FROM participants WHERE giveaway_id=$1 ORDER BY joined_at", gid)
     if not giveaway:
         await message.answer("Tanlov topilmadi.")
         return
     output = io.StringIO()
     writer = csv.writer(output)
-    writer.writerow(["telegram_id", "username", "first_name", "joined_at_utc"])
+    writer.writerow(["telegram_id", "username", "first_name", "phone_number", "joined_at_utc"])
     for row in rows:
-        writer.writerow([row["user_id"], row["username"] or "", row["first_name"], row["joined_at"].astimezone(timezone.utc).isoformat()])
+        writer.writerow([row["user_id"], row["username"] or "", row["first_name"], row["phone_number"] or "", row["joined_at"].astimezone(timezone.utc).isoformat()])
     file = BufferedInputFile(output.getvalue().encode("utf-8-sig"), filename=f"giveaway_{gid}_participants.csv")
     await message.answer_document(file, caption=f"📋 {html.escape(giveaway['title'])}\nIshtirokchilar: {len(rows)}")
 
@@ -461,13 +519,21 @@ async def draw_command(message: Message, command: CommandObject):
         lines.append(f"<b>{place}-o‘rin:</b> {name}{username}\n🎁 {html.escape(giveaway['prizes'][place - 1])}")
     lines.append("\nRandom qur'a yakunlandi. Barcha g‘oliblarni tabriklaymiz! 🥳")
     result = "\n".join(lines)
+    result += "\n\n📩 Sovrinni olish uchun admin bilan bog‘laning: @asomiddinmeliboyev"
     try:
-        await bot.send_message(giveaway["channel_id"], result)
+        async with pool.acquire() as conn:
+            already_posted = await conn.fetchval("SELECT result_posted_at FROM giveaways WHERE id=$1", gid)
+        if already_posted:
+            await message.answer("ℹ️ Bu tanlov natijalari kanalga avval joylangan.")
+            return
+        post = await bot.send_message(giveaway["channel_id"], result)
+        async with pool.acquire() as conn:
+            await conn.execute("UPDATE giveaways SET result_post_message_id=$1,result_posted_at=NOW() WHERE id=$2", post.message_id, gid)
     except TelegramAPIError:
         log.exception("Could not publish draw result to channel")
-        await message.answer("G‘oliblar saqlandi, ammo kanalga natija yuborilmadi.\n\n" + result)
+        await message.answer("G‘oliblar bazaga saqlandi, ammo kanalga natija yuborilmadi. Botning post yuborish huquqini tekshiring.\n\n" + result)
         return
-    await message.answer("✅ Qur'a yakunlandi va kanalga yuborildi.\n\n" + result)
+    await message.answer("✅ Qur'a yakunlandi va natijalar kanalga joylandi.\n\n" + result)
 
 
 @dp.message(Command("cancel"))
