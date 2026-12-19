@@ -243,7 +243,7 @@ async def help_button(callback: CallbackQuery):
     if admin(callback.from_user.id):
         await callback.message.answer(
             "<b>Buyruqlar</b>\n/new — tanlov yaratish\n/active — faol tanlovlar\n"
-            "/participants ID — CSV ro‘yxat\n/draw ID — random qur'a\n/cancel ID — bekor qilish"
+            "/participants ID — CSV ro‘yxat\n/draw ID — random qur'a\n/publish ID — natijani qayta yuborish\n/cancel ID — bekor qilish"
         )
     await callback.answer()
 
@@ -513,10 +513,12 @@ async def draw_command(message: Message, command: CommandObject):
         f"👥 Ro‘yxat: {len(participants)} · ✅ Obunasi tasdiqlandi: {len(eligible)}",
         ""
     ]
+    medals = ["🥇", "🥈", "🥉"]
     for place, person in enumerate(chosen, 1):
         name = html.escape(person["first_name"])
         username = f" (@{html.escape(person['username'])})" if person["username"] else ""
-        lines.append(f"<b>{place}-o‘rin:</b> {name}{username}\n🎁 {html.escape(giveaway['prizes'][place - 1])}")
+        medal = medals[place - 1] if place <= len(medals) else "🎁"
+        lines.append(f"{medal} <b>{place}-o‘rin:</b> {name}{username}\n🎁 {html.escape(giveaway['prizes'][place - 1])}")
     lines.append("\nRandom qur'a yakunlandi. Barcha g‘oliblarni tabriklaymiz! 🥳")
     result = "\n".join(lines)
     result += "\n\n📩 Sovrinni olish uchun admin bilan bog‘laning: @asomiddinmeliboyev"
@@ -534,6 +536,77 @@ async def draw_command(message: Message, command: CommandObject):
         await message.answer("G‘oliblar bazaga saqlandi, ammo kanalga natija yuborilmadi. Botning post yuborish huquqini tekshiring.\n\n" + result)
         return
     await message.answer("✅ Qur'a yakunlandi va natijalar kanalga joylandi.\n\n" + result)
+
+
+@dp.message(Command("publish"))
+async def publish_command(message: Message, command: CommandObject):
+    if not admin(message.from_user.id):
+        return
+    try:
+        gid = int((command.args or "").strip())
+    except ValueError:
+        await message.answer("Foydalanish: /publish 12")
+        return
+    async with pool.acquire() as conn:
+        giveaway = await conn.fetchrow("SELECT * FROM giveaways WHERE id=$1", gid)
+        winners = await conn.fetch("SELECT place,username,first_name,prize FROM giveaway_winners WHERE giveaway_id=$1 ORDER BY place", gid)
+        posted = await conn.fetchval("SELECT result_posted_at FROM giveaways WHERE id=$1", gid)
+    if not giveaway or giveaway["status"] != "completed":
+        await message.answer("Bu tanlov uchun qur'a hali yakunlanmagan.")
+        return
+    if posted:
+        await message.answer("Natijalar avvalroq kanalga joylangan.")
+        return
+    if not winners:
+        await message.answer("Saqlangan g‘oliblar topilmadi. Kanalga e’lon yuborilmadi.")
+        return
+    lines = [f"🎉 <b>{html.escape(giveaway['title'])} — G‘OLIBLAR!</b>", ""]
+    medals = ["🥇", "🥈", "🥉"]
+    for row in winners:
+        name = html.escape(row["first_name"])
+        username = f" (@{html.escape(row['username'])})" if row["username"] else ""
+        medal = medals[row["place"] - 1] if row["place"] <= len(medals) else "🎁"
+        lines.append(f"{medal} <b>{row['place']}-o‘rin:</b> {name}{username}\n🎁 {html.escape(row['prize'])}")
+    lines.append("\n🥳 Barcha g‘oliblarni tabriklaymiz!")
+    lines.append("\n📩 Sovrinni olish uchun admin bilan bog‘laning: @asomiddinmeliboyev")
+    result = "\n".join(lines)
+    try:
+        post = await bot.send_message(giveaway["channel_id"], result)
+        async with pool.acquire() as conn:
+            await conn.execute("UPDATE giveaways SET result_post_message_id=$1,result_posted_at=NOW() WHERE id=$2 AND result_posted_at IS NULL", post.message_id, gid)
+    except TelegramAPIError:
+        log.exception("Retry publishing failed for giveaway %s", gid)
+        await message.answer("Kanalga yuborib bo‘lmadi. Botning kanal admin huquqini tekshiring.")
+        return
+    await message.answer("✅ Saqlangan g‘oliblar ro‘yxati kanalga joylandi.")
+
+
+async def expiry_notifier():
+    while True:
+        try:
+            async with pool.acquire() as conn:
+                rows = await conn.fetch("""
+                    UPDATE giveaways SET expiry_notified_at=NOW()
+                    WHERE id IN (
+                        SELECT id FROM giveaways
+                        WHERE status='active' AND ends_at<=NOW() AND expiry_notified_at IS NULL
+                        FOR UPDATE SKIP LOCKED
+                    )
+                    RETURNING id,title
+                """)
+            for row in rows:
+                for admin_id in ADMIN_IDS:
+                    try:
+                        await bot.send_message(
+                            admin_id,
+                            f"⏰ <b>Tanlov muddati tugadi!</b>\n{html.escape(row['title'])} · ID: <code>{row['id']}</code>\n"
+                            f"Qur'ani boshlash: <code>/draw {row['id']}</code>"
+                        )
+                    except TelegramAPIError:
+                        log.warning("Could not notify admin %s about giveaway %s", admin_id, row["id"])
+        except Exception:
+            log.exception("Expiry notification loop failed")
+        await asyncio.sleep(30)
 
 
 @dp.message(Command("cancel"))
@@ -567,7 +640,15 @@ async def main():
         raise RuntimeError("Bot username topilmadi.")
     log.info("Bot ishga tushdi: @%s", bot_username)
     try:
-        await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
+        notifier_task = asyncio.create_task(expiry_notifier())
+        try:
+            await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
+        finally:
+            notifier_task.cancel()
+            try:
+                await notifier_task
+            except asyncio.CancelledError:
+                pass
     finally:
         if pool:
             await pool.close()
