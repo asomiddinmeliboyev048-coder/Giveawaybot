@@ -18,6 +18,7 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import (BufferedInputFile, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message, ReplyKeyboardMarkup, KeyboardButton, ReplyKeyboardRemove)
 from dotenv import load_dotenv
+from aiohttp import web
 
 load_dotenv()
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
@@ -705,6 +706,25 @@ async def help_command(message: Message):
         await message.answer("Tanlovda qatnashish uchun kanal postidagi tugmani bosing.")
 
 
+async def health_check(request: web.Request) -> web.Response:
+    return web.json_response({"status": "ok", "service": "giveawaybot"})
+
+
+async def start_http_server() -> web.AppRunner:
+    app = web.Application()
+    app.router.add_get("/", health_check)
+    app.router.add_get("/health", health_check)
+
+    runner = web.AppRunner(app)
+    await runner.setup()
+
+    port = int(os.getenv("PORT", "10000"))
+    site = web.TCPSite(runner, host="0.0.0.0", port=port)
+    await site.start()
+    log.info("HTTP health server listening on 0.0.0.0:%s", port)
+    return runner
+
+
 async def main():
     global bot_username
     await init_db()
@@ -712,18 +732,20 @@ async def main():
     bot_username = me.username or ""
     if not bot_username:
         raise RuntimeError("Bot username topilmadi.")
+
+    http_runner = await start_http_server()
+    notifier_task = asyncio.create_task(expiry_notifier())
     log.info("Bot ishga tushdi: @%s", bot_username)
+
     try:
-        notifier_task = asyncio.create_task(expiry_notifier())
-        try:
-            await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
-        finally:
-            notifier_task.cancel()
-            try:
-                await notifier_task
-            except asyncio.CancelledError:
-                pass
+        await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
     finally:
+        notifier_task.cancel()
+        try:
+            await notifier_task
+        except asyncio.CancelledError:
+            pass
+        await http_runner.cleanup()
         if pool:
             await pool.close()
         await bot.session.close()
