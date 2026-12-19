@@ -488,7 +488,20 @@ async def draw_command(message: Message, command: CommandObject):
     if not eligible:
         async with pool.acquire() as conn:
             await conn.execute("UPDATE giveaways SET status='completed',completed_at=NOW() WHERE id=$1", gid)
-        await message.answer("⚠️ Obunasi tasdiqlangan ishtirokchi topilmadi. Tanlov yakunlandi.")
+        notice = (
+            f"⚠️ <b>{html.escape(giveaway['title'])} — TANLOV YAKUNLANDI</b>\n\n"
+            "Qayta tekshiruvdan so‘ng kanalga obunasi tasdiqlangan ishtirokchi topilmadi. "
+            "Shu sababli ushbu tanlovda g‘olib aniqlanmadi.\n\n"
+            "📩 Savollar bo‘yicha admin: @asomiddinmeliboyev"
+        )
+        try:
+            post = await bot.send_message(giveaway["channel_id"], notice)
+            async with pool.acquire() as conn:
+                await conn.execute("UPDATE giveaways SET result_post_message_id=$1,result_posted_at=NOW() WHERE id=$2", post.message_id, gid)
+            await message.answer("⚠️ Obunasi tasdiqlangan ishtirokchi topilmadi. Bu haqda kanalga xabar yuborildi.")
+        except TelegramAPIError:
+            log.exception("Could not publish empty draw result for giveaway %s", gid)
+            await message.answer("⚠️ Obunasi tasdiqlangan ishtirokchi topilmadi. Kanalga xabar yuborilmadi.")
         return
 
     chosen = random.SystemRandom().sample(eligible, min(giveaway["winners_count"], len(eligible)))
@@ -626,7 +639,7 @@ async def cancel_command(message: Message, command: CommandObject):
 @dp.message(Command("help"))
 async def help_command(message: Message):
     if admin(message.from_user.id):
-        await message.answer("<b>Buyruqlar</b>\n/admin — panel\n/new — tanlov yaratish\n/active — faol tanlovlar\n/participants ID — CSV\n/draw ID — random qur'a\n/cancel ID — bekor qilish")
+        await message.answer("<b>Buyruqlar</b>\n/admin — panel\n/new — tanlov yaratish\n/active — faol tanlovlar\n/participants ID — CSV\n/draw ID — random qur'a\n/publish ID — natijani qayta yuborish\n/cancel ID — bekor qilish")
     else:
         await message.answer("Tanlovda qatnashish uchun kanal postidagi tugmani bosing.")
 
